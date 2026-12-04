@@ -4,29 +4,41 @@
  * --------------------------------------------------------------------
  */
 
-import { MdxCompileOptions, MdxResult, ParsedJsxTag } from './types.js';
-import { safeEval, safeEvalResult } from './expression.js';
+import { MdxCompileOptions, MdxResult } from './types.js';
+import { safeEvalResult } from './expression.js';
 import {
   protectFences,
   restoreFences,
   parseImportsAndExports,
-  findNextJsxTag
+  findNextJsxTag,
 } from './parser.js';
+
+const ESCAPE_ATTR_TEST_RE = /[&"<>]/;
+const ESCAPE_ATTR_REPLACE_RE = /[&"<>]/g;
+const ATTR_ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '"': '&quot;',
+  '<': '&lt;',
+  '>': '&gt;',
+};
+
+const SAFE_HTML_ATTR_KEY_RE = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
+const IMPORT_EXPORT_HINT_RE = /(?:^|\n)[ \t]*(?:import|export)\s/;
 
 function escapeHtmlAttr(val: any): string {
   if (typeof val === 'object') {
     val = JSON.stringify(val);
   }
-  return String(val)
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  const str = String(val);
+  return ESCAPE_ATTR_TEST_RE.test(str)
+    ? str.replace(ESCAPE_ATTR_REPLACE_RE, (ch) => ATTR_ESCAPE_MAP[ch])
+    : str;
 }
 
 function propsToHtmlAttrs(props: Record<string, any>): string {
   const attrs: string[] = [];
   for (const [key, val] of Object.entries(props)) {
+    if (!SAFE_HTML_ATTR_KEY_RE.test(key)) continue;
     if (val === false || val === null || val === undefined) continue;
     if (val === true) {
       attrs.push(key);
@@ -42,11 +54,14 @@ function propsToHtmlAttrs(props: Record<string, any>): string {
  * and unescapes `\{` and `\}`.
  */
 function evaluateTextExpressions(text: string, scope: Record<string, any>): string {
+  if (!text.includes('{') && !text.includes('\\}')) {
+    return text;
+  }
+
   let result = '';
   let i = 0;
 
   while (i < text.length) {
-    // Check for escaped \{ or \}
     if (text[i] === '\\' && (text[i + 1] === '{' || text[i + 1] === '}')) {
       result += text[i + 1];
       i += 2;
@@ -83,11 +98,13 @@ function evaluateTextExpressions(text: string, scope: Record<string, any>): stri
         if (expr) {
           const { success, value } = safeEvalResult(expr, scope);
           if (success) {
-            result += value === undefined || value === null
-              ? ''
-              : (typeof value === 'object' ? JSON.stringify(value) : String(value));
+            result +=
+              value === undefined || value === null
+                ? ''
+                : typeof value === 'object'
+                  ? JSON.stringify(value)
+                  : String(value);
           } else {
-            // Unresolved or invalid expression - preserve raw text untouched
             result += rawWithBraces;
           }
         } else {
@@ -113,6 +130,8 @@ function processJsxInText(
   options: MdxCompileOptions,
   mergedScope: Record<string, any>
 ): string {
+  if (!text.includes('<')) return text;
+
   const components = options.components || {};
   const allowUnknown = options.allowUnknownTags !== false;
   let result = '';
@@ -125,18 +144,17 @@ function processJsxInText(
       break;
     }
 
-    // Append text leading up to the tag
     result += text.slice(cursor, tag.start);
 
-    // Recursively process children if present
     let processedChildren = tag.children;
     if (processedChildren && (processedChildren.includes('<') || processedChildren.includes('{'))) {
       processedChildren = processJsxInText(processedChildren, options, mergedScope);
     }
 
-    // Render component
     let rendered = '';
-    const customHandler = components[tag.tagName];
+    const customHandler = Object.prototype.hasOwnProperty.call(components, tag.tagName)
+      ? components[tag.tagName]
+      : undefined;
 
     if (typeof customHandler === 'function') {
       rendered = String(customHandler(tag.props, processedChildren));
@@ -166,8 +184,18 @@ function processJsxInText(
  * Compiles MDX source text into clean Markdown / HTML output.
  */
 export function compile(mdx: string, options: MdxCompileOptions = {}): MdxResult {
-  if (!mdx) {
+  if (!mdx || typeof mdx !== 'string') {
     return { content: '', exports: {}, imports: [] };
+  }
+
+  // O(1)-ish bypass for plain Markdown documents with no JSX, expressions, or ESM declarations
+  if (
+    !mdx.includes('<') &&
+    !mdx.includes('{') &&
+    !mdx.includes('\\}') &&
+    !IMPORT_EXPORT_HINT_RE.test(mdx)
+  ) {
+    return { content: mdx, exports: {}, imports: [] };
   }
 
   // 1. Protect code blocks, backticks, comments, and frontmatter
@@ -182,7 +210,7 @@ export function compile(mdx: string, options: MdxCompileOptions = {}): MdxResult
 
   const mergedScope = {
     ...initialScope,
-    ...parsedExports
+    ...parsedExports,
   };
 
   // 3. Process JSX components
@@ -199,7 +227,7 @@ export function compile(mdx: string, options: MdxCompileOptions = {}): MdxResult
   return {
     content: finalContent,
     exports: parsedExports,
-    imports
+    imports,
   };
 }
 

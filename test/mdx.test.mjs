@@ -274,3 +274,41 @@ test('19. CRLF line endings preserve fences and content with 100% fidelity', () 
   assert.ok(res.content.includes('```json "docmd.config.json"'));
 });
 
+test('20. Security: blocks Function.prototype.constructor, computed bracket RCE, and dynamic import()', () => {
+  const escapes = [
+    "{(() => {}).constructor('return process')()}",
+    "{[].filter.constructor('return globalThis')()}",
+    "{''['con' + 'structor']('return process')()}",
+    "{''['constructor']('return 1')()}",
+    "{user.constructor}",
+    "{import('node:fs')}",
+  ];
+  for (const payload of escapes) {
+    const out = evaluate(payload, { user: { name: 'Alice' } });
+    // Blocked expressions fail closed and remain unevaluated raw text rather than executing
+    assert.equal(out, payload, `sandbox escape executed or leaked: ${payload} -> ${out}`);
+  }
+});
+
+test('21. Supports hyphenated frontmatter keys in scope without SyntaxError', () => {
+  const out = evaluate('Version: {version + 1}', { 'nav-title': 'Guide', 'og:image': '/a.png', version: 9 });
+  assert.equal(out, 'Version: 10');
+});
+
+test('22. Handles ">" inside quoted and brace attributes cleanly', () => {
+  const mdx = `<Card title="a > b" show={10 > 5 ? 'yes' : 'no'}>Body</Card>`;
+  let captured = null;
+  const res = compile(mdx, {
+    components: {
+      Card: (props, children) => {
+        captured = props;
+        return `<section title="${props.title}" data-show="${props.show}">${children}</section>`;
+      },
+    },
+  });
+  assert.equal(captured.title, 'a > b');
+  assert.equal(captured.show, 'yes');
+  assert.equal(res.content, '<section title="a > b" data-show="yes">Body</section>');
+});
+
+

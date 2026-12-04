@@ -12,6 +12,8 @@ export interface FencedState {
   fences: string[];
 }
 
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Temporarily extracts code blocks, comments, and frontmatter to ensure
  * they are never parsed as JSX or expressions.
@@ -50,13 +52,11 @@ export function protectFences(text: string): FencedState {
     const lineClean = line.replace(/\r$/, '');
 
     if (!inFence) {
-      // 0-3 spaces of indentation, then 3+ backticks or tildes
       const match = lineClean.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
       if (match) {
         const marker = match[1];
         const info = match[2];
         const ch = marker[0];
-        // CommonMark: backtick fence info strings cannot contain backticks
         if (ch !== '`' || !info.includes('`')) {
           inFence = true;
           fenceChar = ch;
@@ -68,7 +68,6 @@ export function protectFences(text: string): FencedState {
       outputLines.push(line);
     } else {
       fenceBuffer.push(line);
-      // Closing fence: 0-3 spaces, same fence character, at least fenceLength count, optional whitespace after
       const closeRegex = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLength},}[ \\t]*$`);
       if (closeRegex.test(lineClean)) {
         inFence = false;
@@ -87,22 +86,28 @@ export function protectFences(text: string): FencedState {
   let cleaned = outputLines.join('\n');
 
   // 3. Protect HTML comments
-  cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, (match) => {
-    fences.push(match);
-    return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
-  });
+  if (cleaned.includes('<!--')) {
+    cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, (match) => {
+      fences.push(match);
+      return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
+    });
+  }
 
   // 4. Protect <script> and <style> blocks
-  cleaned = cleaned.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, (match) => {
-    fences.push(match);
-    return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
-  });
+  if (cleaned.includes('<')) {
+    cleaned = cleaned.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, (match) => {
+      fences.push(match);
+      return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
+    });
+  }
 
   // 5. Protect inline code (backticks without paragraph breaks)
-  cleaned = cleaned.replace(/(?<!`)(`+)(?!`)([^\r\n]+?)\1(?!`)/g, (match) => {
-    fences.push(match);
-    return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
-  });
+  if (cleaned.includes('`')) {
+    cleaned = cleaned.replace(/(?<!`)(`+)(?!`)([^\r\n]+?)\1(?!`)/g, (match) => {
+      fences.push(match);
+      return `\x00DOCMD_LITEMDX_FENCE_${fences.length - 1}\x00`;
+    });
+  }
 
   return { cleanedText: cleaned, fences };
 }
@@ -111,6 +116,7 @@ export function protectFences(text: string): FencedState {
  * Restores protected blocks back into the text.
  */
 export function restoreFences(text: string, fences: string[]): string {
+  if (fences.length === 0) return text;
   return text.replace(/\x00DOCMD_LITEMDX_FENCE_(\d+)\x00/g, (_, idx) => {
     const i = parseInt(idx, 10);
     return fences[i] !== undefined ? fences[i] : '';
@@ -131,6 +137,10 @@ export function parseImportsAndExports(
   const imports: Array<{ raw: string; specifiers: string[]; source: string; defaultImport?: string }> = [];
   const exportsObj: Record<string, any> = {};
 
+  if (!text.includes('import') && !text.includes('export')) {
+    return { cleanedText: text, imports, exports: exportsObj };
+  }
+
   // Parse imports: import { A, B } from 'source' or import A from 'source'
   const importRegex = /^import\s+(?:(?:(\w+)\s*,?\s*)?(?:\{([^}]+)\})?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm;
   let cleaned = text.replace(importRegex, (match, defaultImport, namedImports, source) => {
@@ -145,16 +155,18 @@ export function parseImportsAndExports(
       raw: match,
       source,
       defaultImport: defaultImport ? defaultImport.trim() : undefined,
-      specifiers
+      specifiers,
     });
     return '';
   });
 
   // Parse exports: export const name = value;
   const exportRegex = /^export\s+(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*([^;\r\n]+);?/gm;
-  cleaned = cleaned.replace(exportRegex, (match, varName, valueRaw) => {
-    const val = safeEval(valueRaw.trim(), { ...scope, ...exportsObj });
-    exportsObj[varName] = val;
+  cleaned = cleaned.replace(exportRegex, (_match, varName, valueRaw) => {
+    if (!DANGEROUS_KEYS.has(varName)) {
+      const val = safeEval(valueRaw.trim(), { ...scope, ...exportsObj });
+      exportsObj[varName] = val;
+    }
     return '';
   });
 
@@ -172,34 +184,45 @@ export function parseAttributes(
   const props: Record<string, any> = {};
   if (!rawAttrs || !rawAttrs.trim()) return props;
 
-  let str = rawAttrs.trim();
+  const str = rawAttrs.trim();
   let i = 0;
 
   while (i < str.length) {
-    // Skip whitespace
     while (i < str.length && /\s/.test(str[i])) i++;
     if (i >= str.length) break;
 
-    // Check for spread attribute: {...obj}
+    // Spread attribute: {...obj}
     if (str[i] === '{' && str[i + 1] === '.' && str[i + 2] === '.' && str[i + 3] === '.') {
       let depth = 1;
-      let start = i + 4;
+      const start = i + 4;
       i += 4;
+      let inStr: string | null = null;
       while (i < str.length && depth > 0) {
-        if (str[i] === '{') depth++;
-        else if (str[i] === '}') depth--;
+        const c = str[i];
+        if (inStr) {
+          if (c === '\\' && i + 1 < str.length) i++;
+          else if (c === inStr) inStr = null;
+        } else {
+          if (c === '"' || c === "'" || c === '`') inStr = c;
+          else if (c === '{') depth++;
+          else if (c === '}') depth--;
+        }
         i++;
       }
       const spreadExpr = str.slice(start, i - 1).trim();
       const spreadVal = safeEval(spreadExpr, scope);
-      if (spreadVal && typeof spreadVal === 'object') {
-        Object.assign(props, spreadVal);
+      if (spreadVal && typeof spreadVal === 'object' && !Array.isArray(spreadVal)) {
+        for (const k of Object.keys(spreadVal)) {
+          if (!DANGEROUS_KEYS.has(k)) {
+            props[k] = spreadVal[k];
+          }
+        }
       }
       continue;
     }
 
     // Read attribute key
-    let keyStart = i;
+    const keyStart = i;
     while (i < str.length && /[a-zA-Z0-9_$.:-]/.test(str[i])) i++;
     const key = str.slice(keyStart, i);
     if (!key) {
@@ -207,38 +230,36 @@ export function parseAttributes(
       continue;
     }
 
-    // Skip whitespace after key
+    const isSafeKey = !DANGEROUS_KEYS.has(key);
+
     while (i < str.length && /\s/.test(str[i])) i++;
 
-    // Boolean flag if not followed by '=': e.g. `<Button disabled />`
+    // Boolean flag if not followed by '='
     if (i >= str.length || str[i] !== '=') {
-      props[key] = true;
+      if (isSafeKey) props[key] = true;
       continue;
     }
 
-    // Skip '='
     i++;
     while (i < str.length && /\s/.test(str[i])) i++;
     if (i >= str.length) {
-      props[key] = true;
+      if (isSafeKey) props[key] = true;
       break;
     }
 
     const quote = str[i];
     if (quote === '"' || quote === "'") {
-      // String attribute: `key="value"`
       i++;
-      let valStart = i;
+      const valStart = i;
       while (i < str.length && str[i] !== quote) {
         if (str[i] === '\\' && i + 1 < str.length) i++;
         i++;
       }
-      props[key] = str.slice(valStart, i);
-      i++; // Skip closing quote
-    } else if (quote === '{') {
-      // Expression attribute: `key={expr}`
+      if (isSafeKey) props[key] = str.slice(valStart, i);
       i++;
-      let valStart = i;
+    } else if (quote === '{') {
+      i++;
+      const valStart = i;
       let depth = 1;
       let inStr: string | null = null;
       while (i < str.length && depth > 0) {
@@ -254,94 +275,171 @@ export function parseAttributes(
         if (depth > 0) i++;
       }
       const expr = str.slice(valStart, i).trim();
-      props[key] = safeEval(expr, scope);
-      i++; // Skip closing '}'
+      if (isSafeKey) props[key] = safeEval(expr, scope);
+      i++;
     } else {
-      // Unquoted literal
-      let valStart = i;
+      const valStart = i;
       while (i < str.length && !/\s/.test(str[i])) i++;
       const rawVal = str.slice(valStart, i);
-      props[key] = safeEval(rawVal, scope);
+      if (isSafeKey) props[key] = safeEval(rawVal, scope);
     }
   }
 
   return props;
 }
 
+const TAG_NAME_START_RE = /<([A-Z][a-zA-Z0-9_$.-]*|[a-z0-9]+-[a-z0-9-]*)(?=[\s/>])/g;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Quote-aware and `{...}` brace-depth-aware scanner from right after `<TagName`
+ * to the matching closing `>` or `/>` of the opening tag.
+ * Fixes `<Card title="a > b" />` and `<Alert show={x > 0}>` without regex backtracking.
+ */
+function scanOpeningTagEnd(
+  text: string,
+  attrStart: number
+): { end: number; rawAttrs: string; isSelfClosing: boolean } | null {
+  let i = attrStart;
+  let quote: string | null = null;
+  let braceDepth = 0;
+
+  while (i < text.length) {
+    const c = text[i];
+
+    if (quote) {
+      if (c === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (c === quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      i++;
+      continue;
+    }
+
+    if (c === '{') {
+      braceDepth++;
+      i++;
+      continue;
+    }
+
+    if (c === '}') {
+      if (braceDepth > 0) braceDepth--;
+      i++;
+      continue;
+    }
+
+    if (braceDepth === 0 && c === '>') {
+      // Check if preceded by `/` (`/>`)
+      let slashPos = i - 1;
+      const isSelfClosing = slashPos >= attrStart && text[slashPos] === '/';
+      const rawAttrs = text.slice(attrStart, isSelfClosing ? slashPos : i);
+      return { end: i + 1, rawAttrs, isSelfClosing };
+    }
+
+    // Unquoted `<` at braceDepth 0 means this wasn't a closed JSX opening tag
+    if (braceDepth === 0 && c === '<') {
+      return null;
+    }
+
+    i++;
+  }
+
+  return null;
+}
+
 /**
  * Searches and parses top-level JSX tags within text.
- * Accurately tracks nesting depth for blocks with matching opening and closing tags.
+ * Accurately tracks nesting depth and quote/brace-escaped `>` inside attributes.
  */
 export function findNextJsxTag(
   text: string,
   startIndex: number = 0,
   scope: Record<string, any> = {}
 ): ParsedJsxTag | null {
-  // Matches tag opening: <Card or <Tabs.Item or <my-component
-  const openRegex = /<([A-Z][a-zA-Z0-9_$.-]*|[a-z0-9]+-[a-z0-9-]+)(\s+[\s\S]*?)?(\/?)>/g;
-  openRegex.lastIndex = startIndex;
+  const startRegex = new RegExp(TAG_NAME_START_RE.source, 'g');
+  startRegex.lastIndex = startIndex;
 
   let match: RegExpExecArray | null;
-  while ((match = openRegex.exec(text)) !== null) {
-    const rawOpening = match[0];
-    const tagName = match[1];
-    const rawAttrs = match[2] || '';
-    const isSelfClosing = match[3] === '/' || rawOpening.endsWith('/>');
+  while ((match = startRegex.exec(text)) !== null) {
     const tagStart = match.index;
+    const tagName = match[1];
+    const attrStart = tagStart + 1 + tagName.length;
 
-    const props = parseAttributes(rawAttrs, scope);
+    const scanned = scanOpeningTagEnd(text, attrStart);
+    if (!scanned) {
+      startRegex.lastIndex = attrStart;
+      continue;
+    }
 
-    if (isSelfClosing) {
+    const rawOpening = text.slice(tagStart, scanned.end);
+    const props = parseAttributes(scanned.rawAttrs, scope);
+
+    if (scanned.isSelfClosing) {
       return {
         raw: rawOpening,
         tagName,
         props,
         isSelfClosing: true,
         start: tagStart,
-        end: tagStart + rawOpening.length
+        end: scanned.end,
       };
     }
 
-    // Find matching closing tag </TagName> respecting nesting
-    const closePattern = new RegExp(`</${tagName.replace('.', '\\.')}\\s*>`, 'g');
-    const openPattern = new RegExp(`<${tagName.replace('.', '\\.')}(\\s+[\\s\S]*?)?(\\/?)>`, 'g');
+    const escapedTag = escapeRegExp(tagName);
+    const closePattern = new RegExp(`</${escapedTag}\\s*>`, 'g');
+    const nestedOpenStart = new RegExp(`<${escapedTag}(?=[\\s/>])`, 'g');
 
     let depth = 1;
-    let cursor = tagStart + rawOpening.length;
+    let cursor = scanned.end;
     let finalEnd = -1;
     let children = '';
 
     while (depth > 0 && cursor < text.length) {
       closePattern.lastIndex = cursor;
-      openPattern.lastIndex = cursor;
+      nestedOpenStart.lastIndex = cursor;
 
       const nextClose = closePattern.exec(text);
-      const nextOpen = openPattern.exec(text);
-
       if (!nextClose) {
-        // Tag wasn't closed properly; treat as self-closing
         return {
           raw: rawOpening,
           tagName,
           props,
           isSelfClosing: true,
           start: tagStart,
-          end: tagStart + rawOpening.length
+          end: scanned.end,
         };
       }
 
-      if (nextOpen && nextOpen.index < nextClose.index) {
-        if (!nextOpen[0].endsWith('/>') && nextOpen[2] !== '/') {
-          depth++;
+      const nextOpenMatch = nestedOpenStart.exec(text);
+      if (nextOpenMatch && nextOpenMatch.index < nextClose.index) {
+        const nestedAttrStart = nextOpenMatch.index + 1 + tagName.length;
+        const nestedScanned = scanOpeningTagEnd(text, nestedAttrStart);
+        if (nestedScanned) {
+          if (!nestedScanned.isSelfClosing) {
+            depth++;
+          }
+          cursor = nestedScanned.end;
+          continue;
         }
-        cursor = nextOpen.index + nextOpen[0].length;
-      } else {
-        depth--;
-        cursor = nextClose.index + nextClose[0].length;
-        if (depth === 0) {
-          finalEnd = cursor;
-          children = text.slice(tagStart + rawOpening.length, nextClose.index);
-        }
+      }
+
+      depth--;
+      cursor = nextClose.index + nextClose[0].length;
+      if (depth === 0) {
+        finalEnd = cursor;
+        children = text.slice(scanned.end, nextClose.index);
       }
     }
 
@@ -353,7 +451,7 @@ export function findNextJsxTag(
         children,
         isSelfClosing: false,
         start: tagStart,
-        end: finalEnd
+        end: finalEnd,
       };
     }
   }
