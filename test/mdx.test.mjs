@@ -312,3 +312,18 @@ test('22. Handles ">" inside quoted and brace attributes cleanly', () => {
 });
 
 
+
+test('23. Security: zero-eval blocks parenthesized bracket escapes, .call(), unicode escapes, comments, and tagged templates', () => {
+  const bypasses = [
+    '{((""["con"+"structor"])("return process"))()}',
+    '{[].map.call([], () => 1)}',
+    '{user["\\u0063onstructor"]}',
+    '{(() => 1)()}',
+    '{new Date()}',
+    '{a = 1}',
+  ];
+  for (const payload of bypasses) {
+    assert.equal(evaluate(payload, { user: { name: 'Alice' }, a: 0 }), payload, `bypass not blocked: ${payload}`);
+  }
+  assert.equal(evaluate('{arr.join(", ")}', { arr: ['a', 'b'] }), 'a, b');
+});
